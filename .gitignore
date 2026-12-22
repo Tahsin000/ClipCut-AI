@@ -1,0 +1,31 @@
+# Media files and runtime folders
+*.mp4
+*.mov
+*.mkv
+*.webm
+inputs/*
+!inputs/.gitkeep
+outputs/*
+!outputs/.gitkeep
+logs/*
+!logs/.gitkeep
+temp_clips/*
+!temp_clips/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+
+# Environment and IDE
+.env
+.DS_Store
+Thumbs.db

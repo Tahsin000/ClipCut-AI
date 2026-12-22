@@ -1,0 +1,546 @@
+import csv
+import json
+import os
+import subprocess
+import threading
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+from faster_whisper import WhisperModel
+import ollama
+from tqdm import tqdm
+
+INPUT_DIR = Path(os.getenv("INPUT_DIR", "inputs"))
+TEMP_DIR = Path(os.getenv("TEMP_DIR", "temp_clips"))
+LOG_DIR = Path(os.getenv("LOG_DIR", "logs"))
+OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "outputs"))
+
+WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "small")
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+EXTRA_FILLERS = os.getenv("EXTRA_FILLERS", "").strip()
+
+SUPPORTED_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm")
+
+_whisper_lock = threading.Lock()
+_whisper_model: Optional[WhisperModel] = None
+
+ProgressCallback = Callable[[dict], None]
+
+
+def ensure_directories() -> None:
+    """Create required working directories if they do not exist."""
+    for directory in (INPUT_DIR, TEMP_DIR, LOG_DIR, OUTPUT_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def get_whisper_model() -> WhisperModel:
+    """Load and cache the faster-whisper model instance."""
+    global _whisper_model
+    if _whisper_model is not None:
+        return _whisper_model
+
+    with _whisper_lock:
+        if _whisper_model is None:
+            print(
+                f"Loading Whisper model ({WHISPER_MODEL_NAME}, "
+                f"device={WHISPER_DEVICE}, compute_type={WHISPER_COMPUTE_TYPE})..."
+            )
+            _whisper_model = WhisperModel(
+                WHISPER_MODEL_NAME,
+                device=WHISPER_DEVICE,
+                compute_type=WHISPER_COMPUTE_TYPE,
+            )
+            print("Whisper model loaded.")
+    return _whisper_model
+
+
+def get_ollama_client() -> ollama.Client:
+    """Return an Ollama client pointed at the configured host."""
+    return ollama.Client(host=OLLAMA_HOST)
+
+
+def _emit(callback: Optional[ProgressCallback], payload: dict) -> None:
+    """Send a progress event if a callback is provided."""
+    if callback is not None:
+        callback(payload)
+
+
+def generate_transcript(
+    video_path: Path,
+    progress_callback: Optional[ProgressCallback] = None,
+    clip_index: int = 1,
+    total_clips: int = 1,
+) -> list[dict]:
+    """Generate timestamped speech segments from a video using faster-whisper."""
+    model = get_whisper_model()
+    segments, info = model.transcribe(str(video_path), vad_filter=True)
+    total_duration = max(round(info.duration, 2), 0.01)
+
+    print(f"Transcribing: {video_path.name} (Total: {total_duration}s)")
+    _emit(
+        progress_callback,
+        {
+            "stage": "transcribing",
+            "clip_name": video_path.name,
+            "clip_index": clip_index,
+            "total_clips": total_clips,
+            "stage_progress": 0.0,
+            "message": f"Transcribing {video_path.name}",
+        },
+    )
+
+    transcript_data: list[dict] = []
+
+    with tqdm(
+        total=total_duration,
+        unit="s",
+        bar_format="{l_bar}{bar}| {n:.1f}/{total:.1f}s [{elapsed}<{remaining}]",
+        colour="green",
+    ) as pbar:
+        for idx, seg in enumerate(segments):
+            end_time = round(seg.end, 2)
+            transcript_data.append(
+                {
+                    "id": idx,
+                    "start": round(seg.start, 2),
+                    "end": end_time,
+                    "text": seg.text.strip(),
+                }
+            )
+            advance = round(seg.end - pbar.n, 2)
+            if advance > 0:
+                pbar.update(advance)
+
+            pct = min(round((end_time / total_duration) * 100.0, 1), 99.0)
+            _emit(
+                progress_callback,
+                {
+                    "stage": "transcribing",
+                    "clip_name": video_path.name,
+                    "clip_index": clip_index,
+                    "total_clips": total_clips,
+                    "stage_progress": pct,
+                    "message": f"Transcribed {end_time:.1f}s / {total_duration:.1f}s",
+                },
+            )
+
+        if pbar.n < total_duration:
+            pbar.update(round(total_duration - pbar.n, 2))
+
+    _emit(
+        progress_callback,
+        {
+            "stage": "transcribing",
+            "clip_name": video_path.name,
+            "clip_index": clip_index,
+            "total_clips": total_clips,
+            "stage_progress": 100.0,
+            "message": f"Found {len(transcript_data)} speech segments",
+        },
+    )
+    print(f"Found {len(transcript_data)} speech segments.")
+    return transcript_data
+
+
+def filter_with_ollama(
+    transcript_data: list[dict],
+    progress_callback: Optional[ProgressCallback] = None,
+    clip_name: str = "",
+    clip_index: int = 1,
+    total_clips: int = 1,
+) -> list[int]:
+    """Use Ollama to keep meaningful speech segments and drop filler words."""
+    if not transcript_data:
+        return []
+
+    print(f"Analyzing transcript with Ollama ({OLLAMA_MODEL})...")
+    _emit(
+        progress_callback,
+        {
+            "stage": "filtering",
+            "clip_name": clip_name,
+            "clip_index": clip_index,
+            "total_clips": total_clips,
+            "stage_progress": 15.0,
+            "message": f"Filtering {len(transcript_data)} segments with {OLLAMA_MODEL}",
+        },
+    )
+
+    simplified_text = [
+        {"id": item["id"], "text": item["text"]} for item in transcript_data
+    ]
+
+    filler_examples = '"um", "uh", "ah", "erm", "like"'
+    if EXTRA_FILLERS:
+        extra_tokens = ", ".join(
+            f'"{token.strip()}"'
+            for token in EXTRA_FILLERS.split(",")
+            if token.strip()
+        )
+        if extra_tokens:
+            filler_examples = f"{filler_examples}, {extra_tokens}"
+
+    prompt = f"""
+You are a video editing assistant. Analyze these transcript segments.
+Identify the segments that contain MEANINGFUL content and should be KEPT.
+EXCLUDE segments that are only filler words (like {filler_examples}), silence, or false starts.
+
+Return ONLY a JSON object with a single key "keep_ids" containing a list of integer IDs to keep.
+Example output: {{"keep_ids": [0, 2, 3, 5]}}
+
+Transcript:
+{json.dumps(simplified_text, ensure_ascii=False)}
+"""
+
+    try:
+        client = get_ollama_client()
+        response = client.chat(
+            model=OLLAMA_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            format="json",
+            options={"temperature": 0.1},
+        )
+        result = json.loads(response["message"]["content"])
+        keep_ids = [
+            int(seg_id)
+            for seg_id in result.get("keep_ids", [])
+            if isinstance(seg_id, (int, str)) and str(seg_id).isdigit()
+        ]
+        print(
+            f"Ollama selected {len(keep_ids)}/{len(transcript_data)} segments to keep."
+        )
+        _emit(
+            progress_callback,
+            {
+                "stage": "filtering",
+                "clip_name": clip_name,
+                "clip_index": clip_index,
+                "total_clips": total_clips,
+                "stage_progress": 100.0,
+                "message": f"Selected {len(keep_ids)} of {len(transcript_data)} segments",
+            },
+        )
+        return keep_ids
+    except Exception as exc:
+        print(
+            f"Warning: Ollama filtering failed ({exc}). Keeping all segments as fallback."
+        )
+        _emit(
+            progress_callback,
+            {
+                "stage": "filtering",
+                "clip_name": clip_name,
+                "clip_index": clip_index,
+                "total_clips": total_clips,
+                "stage_progress": 100.0,
+                "message": "Fallback active: keeping all segments",
+            },
+        )
+        return [item["id"] for item in transcript_data]
+
+
+def cut_and_log_csv(
+    video_path: Path,
+    transcript_data: list[dict],
+    keep_ids: list[int],
+    csv_writer: csv.writer,
+    progress_callback: Optional[ProgressCallback] = None,
+    clip_index: int = 1,
+    total_clips: int = 1,
+    temp_dir: Optional[Path] = None,
+) -> tuple[list[Path], list[dict]]:
+    """Cut kept segments using FFmpeg and write rows to the edit decision list CSV."""
+    ensure_directories()
+    clip_dir = temp_dir or TEMP_DIR
+    clip_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_clips: list[Path] = []
+    edl_rows: list[dict] = []
+    keep_set = set(keep_ids)
+    total_segments = max(len(transcript_data), 1)
+
+    with tqdm(
+        total=len(transcript_data),
+        desc="Cutting clips",
+        unit="clip",
+        colour="cyan",
+    ) as pbar:
+        for idx, item in enumerate(transcript_data, start=1):
+            status = "KEEP" if item["id"] in keep_set else "DROP"
+
+            if status == "KEEP":
+                clip_name = f"{video_path.stem}_part_{item['id']}.mp4"
+                clip_path = clip_dir / clip_name
+
+                cmd = [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-y",
+                    "-ss",
+                    str(item["start"]),
+                    "-to",
+                    str(item["end"]),
+                    "-i",
+                    str(video_path),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "23",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    str(clip_path),
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"FFmpeg failed cutting {clip_name}: {proc.stderr.strip()}"
+                    )
+                saved_clips.append(clip_path)
+                clip_file_str = str(clip_path)
+            else:
+                clip_file_str = "NONE"
+
+            row = {
+                "source_file": video_path.name,
+                "segment_id": item["id"],
+                "start": item["start"],
+                "end": item["end"],
+                "decision": status,
+                "text": item["text"],
+                "clip_path": clip_file_str,
+            }
+            edl_rows.append(row)
+            csv_writer.writerow(
+                [
+                    row["source_file"],
+                    row["segment_id"],
+                    row["start"],
+                    row["end"],
+                    row["decision"],
+                    row["text"],
+                    row["clip_path"],
+                ]
+            )
+            pbar.update(1)
+
+            pct = round((idx / total_segments) * 100.0, 1)
+            _emit(
+                progress_callback,
+                {
+                    "stage": "cutting",
+                    "clip_name": video_path.name,
+                    "clip_index": clip_index,
+                    "total_clips": total_clips,
+                    "stage_progress": pct,
+                    "message": f"Processed segment {idx}/{len(transcript_data)}",
+                },
+            )
+
+    return saved_clips, edl_rows
+
+
+def join_final_video(
+    clip_paths: list[Path],
+    output_name: str = "final_output.mp4",
+    progress_callback: Optional[ProgressCallback] = None,
+    log_dir: Optional[Path] = None,
+    output_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Concatenate kept clip files into a single final MP4 using FFmpeg."""
+    if not clip_paths:
+        print("No clips to join.")
+        return None
+
+    ensure_directories()
+    active_log_dir = log_dir or LOG_DIR
+    active_output_dir = output_dir or OUTPUT_DIR
+    active_log_dir.mkdir(parents=True, exist_ok=True)
+    active_output_dir.mkdir(parents=True, exist_ok=True)
+
+    concat_file = active_log_dir / "concat_list.txt"
+    with open(concat_file, "w", encoding="utf-8") as handle:
+        for path in clip_paths:
+            safe_path = str(path.resolve()).replace("'", "'\\''")
+            handle.write(f"file '{safe_path}'\n")
+
+    output_path = active_output_dir / output_name
+    print(f"Joining {len(clip_paths)} clips into {output_path}...")
+    _emit(
+        progress_callback,
+        {
+            "stage": "joining",
+            "clip_name": output_name,
+            "clip_index": len(clip_paths),
+            "total_clips": len(clip_paths),
+            "stage_progress": 25.0,
+            "message": f"Joining {len(clip_paths)} kept clips",
+        },
+    )
+
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_file),
+        "-c",
+        "copy",
+        str(output_path),
+    ]
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg failed joining final video: {proc.stderr.strip()}"
+        )
+
+    _emit(
+        progress_callback,
+        {
+            "stage": "joining",
+            "clip_name": output_name,
+            "clip_index": len(clip_paths),
+            "total_clips": len(clip_paths),
+            "stage_progress": 100.0,
+            "message": f"Final video saved to {output_path}",
+        },
+    )
+    print(f"Done. Final video saved at: {output_path}")
+    return output_path
+
+
+def discover_input_videos(input_dir: Optional[Path] = None) -> list[Path]:
+    """List supported video files inside the input directory in sorted order."""
+    directory = input_dir or INPUT_DIR
+    if not directory.exists():
+        return []
+    files = [
+        path
+        for path in sorted(directory.iterdir())
+        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
+    ]
+    return files
+
+
+def run_harness(
+    video_files: Optional[Iterable[Path]] = None,
+    output_name: str = "final_output.mp4",
+    csv_filename: str = "edit_decision_list.csv",
+    progress_callback: Optional[ProgressCallback] = None,
+    temp_dir: Optional[Path] = None,
+    log_dir: Optional[Path] = None,
+    output_dir: Optional[Path] = None,
+) -> dict:
+    """Run the end-to-end transcription, LLM filtering, cutting, and joining pipeline."""
+    ensure_directories()
+    active_log_dir = log_dir or LOG_DIR
+    active_temp_dir = temp_dir or TEMP_DIR
+    active_output_dir = output_dir or OUTPUT_DIR
+    active_log_dir.mkdir(parents=True, exist_ok=True)
+
+    selected_files = (
+        [Path(vf) for vf in video_files]
+        if video_files is not None
+        else discover_input_videos()
+    )
+    if not selected_files:
+        print("No video files found in inputs folder.")
+        return {
+            "output_video": None,
+            "csv_path": None,
+            "edl_rows": [],
+            "kept_clips": [],
+            "total_segments": 0,
+            "kept_segments": 0,
+        }
+
+    total_clips = len(selected_files)
+    print(f"Found {total_clips} video(s) to process.")
+    all_kept_clips: list[Path] = []
+    all_edl_rows: list[dict] = []
+    csv_path = active_log_dir / csv_filename
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as csvfile:
+        writer = csv.writer(csvfile)
+        writer.writerow(
+            [
+                "Source_File",
+                "Segment_ID",
+                "Start",
+                "End",
+                "Decision",
+                "Text",
+                "Clip_Path",
+            ]
+        )
+
+        for idx, video_path in enumerate(selected_files, start=1):
+            print(f"--- [{idx}/{total_clips}] Processing: {video_path.name} ---")
+            transcript = generate_transcript(
+                video_path,
+                progress_callback=progress_callback,
+                clip_index=idx,
+                total_clips=total_clips,
+            )
+            keep_ids = filter_with_ollama(
+                transcript,
+                progress_callback=progress_callback,
+                clip_name=video_path.name,
+                clip_index=idx,
+                total_clips=total_clips,
+            )
+            kept_clips, edl_rows = cut_and_log_csv(
+                video_path,
+                transcript,
+                keep_ids,
+                writer,
+                progress_callback=progress_callback,
+                clip_index=idx,
+                total_clips=total_clips,
+                temp_dir=active_temp_dir,
+            )
+            all_kept_clips.extend(kept_clips)
+            all_edl_rows.extend(edl_rows)
+
+    print(f"Edit Decision List saved to: {csv_path}")
+    final_output = join_final_video(
+        all_kept_clips,
+        output_name=output_name,
+        progress_callback=progress_callback,
+        log_dir=active_log_dir,
+        output_dir=active_output_dir,
+    )
+
+    kept_count = sum(1 for row in all_edl_rows if row["decision"] == "KEEP")
+    return {
+        "output_video": str(final_output) if final_output else None,
+        "csv_path": str(csv_path),
+        "edl_rows": all_edl_rows,
+        "kept_clips": [str(path) for path in all_kept_clips],
+        "total_segments": len(all_edl_rows),
+        "kept_segments": kept_count,
+    }
+
+
+if __name__ == "__main__":
+    run_harness()

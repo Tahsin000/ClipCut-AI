@@ -1,0 +1,14 @@
+.git
+.env
+frontend/node_modules
+frontend/dist
+__pycache__
+*.pyc
+inputs/*
+!inputs/.gitkeep
+outputs/*
+!outputs/.gitkeep
+logs/*
+!logs/.gitkeep
+temp_clips/*
+!temp_clips/.gitkeep
