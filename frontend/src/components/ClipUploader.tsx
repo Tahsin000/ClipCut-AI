@@ -20,12 +20,14 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Progress } from "@/components/ui/progress";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { InputFileInfo } from "@/types";
 
 interface ClipUploaderProps {
   existingInputs: InputFileInfo[];
   isSubmitting: boolean;
+  uploadProgress: number | null;
   onDeleteInput: (filename: string) => Promise<void>;
   onSubmitJob: (params: {
     files: File[];
@@ -53,6 +55,7 @@ function isSupportedVideo(name: string): boolean {
 export function ClipUploader({
   existingInputs,
   isSubmitting,
+  uploadProgress,
   onDeleteInput,
   onSubmitJob,
 }: ClipUploaderProps) {
@@ -363,6 +366,16 @@ export function ClipUploader({
           </Alert>
         )}
 
+        {isSubmitting && uploadProgress !== null && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>Uploading clip(s) to server...</span>
+              <span>{uploadProgress}%</span>
+            </div>
+            <Progress value={uploadProgress} className="h-2" />
+          </div>
+        )}
+
         <Button
           type="button"
           className="w-full"
@@ -372,7 +385,9 @@ export function ClipUploader({
           {isSubmitting ? (
             <>
               <Loader2 className="size-4 animate-spin" />
-              Uploading and queueing...
+              {uploadProgress !== null
+                ? `Uploading (${uploadProgress}%)...`
+                : "Queueing..."}
             </>
           ) : (
             <>

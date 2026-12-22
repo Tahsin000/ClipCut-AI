@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import queue
 import shutil
 import threading
@@ -20,6 +19,7 @@ STAGE_WEIGHTS = {
     "filtering": (0.45, 0.60),
     "cutting": (0.60, 1.0),
 }
+TERMINAL_STATUSES = {"done", "error", "cancelled"}
 
 app = FastAPI(title="ClipCut AI API", version="1.0.0")
 
@@ -33,6 +33,7 @@ app.add_middleware(
 
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict] = {}
+_cancel_events: dict[str, threading.Event] = {}
 _job_queue: queue.Queue[str] = queue.Queue()
 _job_subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
 _jobs_file = engine.LOG_DIR / "jobs_history.json"
@@ -68,7 +69,9 @@ def _load_jobs_history() -> None:
                 continue
             if item.get("status") in {"queued", "running"}:
                 item["status"] = "error"
+                item["stage"] = "error"
                 item["error"] = "Interrupted by container restart."
+                item["message"] = "Interrupted by container restart."
             _jobs[job_id] = item
     except Exception as exc:
         print(f"Warning: failed to load job history: {exc}")
@@ -96,7 +99,7 @@ def _update_job_from_event(job_id: str, event: dict) -> None:
     """Apply a pipeline progress event to the tracked job dictionary."""
     with _jobs_lock:
         job = _jobs.get(job_id)
-        if not job:
+        if not job or job.get("status") in TERMINAL_STATUSES:
             return
 
         stage = event.get("stage", "running")
@@ -141,11 +144,26 @@ def _worker_loop() -> None:
     """Process queued video jobs sequentially so CPU and RAM remain stable."""
     while True:
         job_id = _job_queue.get()
+        job_temp_dir = engine.TEMP_DIR / job_id
+        concat_filename = f"concat_list_{job_id}.txt"
         try:
             with _jobs_lock:
                 job = _jobs.get(job_id)
-                if not job:
+                cancel_event = _cancel_events.get(job_id)
+                if not job or job.get("status") == "cancelled" or (cancel_event and cancel_event.is_set()):
+                    if job and job.get("status") != "cancelled":
+                        job["status"] = "cancelled"
+                        job["stage"] = "cancelled"
+                        job["message"] = "Cancelled before processing started."
+                        job["finished_at"] = time.time()
+                        _save_jobs_history()
+                        snapshot = json.loads(json.dumps(job))
+                    else:
+                        snapshot = None
+                    if snapshot:
+                        _notify_subscribers(job_id, snapshot)
                     continue
+
                 job["status"] = "running"
                 job["stage"] = "transcribing"
                 job["message"] = "Starting pipeline..."
@@ -162,31 +180,60 @@ def _worker_loop() -> None:
                 output_name=output_name,
                 csv_filename=csv_filename,
                 progress_callback=lambda ev, jid=job_id: _update_job_from_event(jid, ev),
+                temp_dir=job_temp_dir,
+                concat_filename=concat_filename,
+                cancel_check=cancel_event.is_set if cancel_event else None,
             )
 
             with _jobs_lock:
-                job = _jobs[job_id]
-                job["status"] = "done"
-                job["stage"] = "done"
-                job["overall_progress"] = 100.0
-                job["finished_at"] = time.time()
-                job["output_video"] = Path(result["output_video"]).name if result["output_video"] else None
-                job["csv_filename"] = Path(result["csv_path"]).name if result["csv_path"] else csv_filename
-                job["edl_rows"] = result["edl_rows"]
-                job["total_segments"] = result["total_segments"]
-                job["kept_segments"] = result["kept_segments"]
-                job["message"] = (
-                    f"Completed. Kept {result['kept_segments']} of "
-                    f"{result['total_segments']} segments."
-                )
-                for clip in job["clips"]:
-                    clip["status"] = "done"
-                    clip["stage"] = "done"
-                    clip["progress"] = 100.0
-                _save_jobs_history()
-                snapshot = json.loads(json.dumps(job))
+                job = _jobs.get(job_id)
+                if job:
+                    job["status"] = "done"
+                    job["stage"] = "done"
+                    job["overall_progress"] = 100.0
+                    job["finished_at"] = time.time()
+                    job["output_video"] = (
+                        Path(result["output_video"]).name if result["output_video"] else None
+                    )
+                    job["csv_filename"] = (
+                        Path(result["csv_path"]).name if result["csv_path"] else csv_filename
+                    )
+                    job["edl_rows"] = result["edl_rows"]
+                    job["total_segments"] = result["total_segments"]
+                    job["kept_segments"] = result["kept_segments"]
+                    job["message"] = (
+                        f"Completed. Kept {result['kept_segments']} of "
+                        f"{result['total_segments']} segments."
+                    )
+                    for clip in job["clips"]:
+                        clip["status"] = "done"
+                        clip["stage"] = "done"
+                        clip["progress"] = 100.0
+                    _save_jobs_history()
+                    snapshot = json.loads(json.dumps(job))
+                else:
+                    snapshot = None
 
-            _notify_subscribers(job_id, snapshot)
+            if snapshot:
+                _notify_subscribers(job_id, snapshot)
+        except engine.JobCancelledError:
+            with _jobs_lock:
+                job = _jobs.get(job_id)
+                if job:
+                    job["status"] = "cancelled"
+                    job["stage"] = "cancelled"
+                    job["message"] = "Cancelled by user."
+                    job["finished_at"] = time.time()
+                    for clip in job["clips"]:
+                        if clip["status"] in {"queued", "running"}:
+                            clip["status"] = "cancelled"
+                            clip["stage"] = "cancelled"
+                    _save_jobs_history()
+                    snapshot = json.loads(json.dumps(job))
+                else:
+                    snapshot = None
+            if snapshot:
+                _notify_subscribers(job_id, snapshot)
         except Exception as exc:
             with _jobs_lock:
                 job = _jobs.get(job_id)
@@ -203,6 +250,10 @@ def _worker_loop() -> None:
             if snapshot:
                 _notify_subscribers(job_id, snapshot)
         finally:
+            shutil.rmtree(job_temp_dir, ignore_errors=True)
+            concat_path = engine.LOG_DIR / concat_filename
+            if concat_path.exists():
+                concat_path.unlink(missing_ok=True)
             _job_queue.task_done()
 
 
@@ -295,7 +346,7 @@ async def create_job(
         destination = engine.INPUT_DIR / safe_name
         with open(destination, "wb") as buffer:
             while chunk := await upload.read(1024 * 1024):
-                buffer.write(chunk)
+                await asyncio.to_thread(buffer.write, chunk)
         if safe_name not in selected_names:
             selected_names.append(safe_name)
 
@@ -359,10 +410,63 @@ async def create_job(
 
     with _jobs_lock:
         _jobs[job_id] = job_record
+        _cancel_events[job_id] = threading.Event()
         _save_jobs_history()
 
     _job_queue.put(job_id)
     return job_record
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict:
+    """Cancel a queued or running job so later queued jobs can proceed."""
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        if job["status"] in TERMINAL_STATUSES:
+            return json.loads(json.dumps(job))
+
+        cancel_event = _cancel_events.setdefault(job_id, threading.Event())
+        cancel_event.set()
+
+        if job["status"] == "queued":
+            job["status"] = "cancelled"
+            job["stage"] = "cancelled"
+            job["message"] = "Cancelled by user."
+            job["finished_at"] = time.time()
+            for clip in job["clips"]:
+                clip["status"] = "cancelled"
+                clip["stage"] = "cancelled"
+            _save_jobs_history()
+        else:
+            job["message"] = "Cancelling after active step..."
+
+        snapshot = json.loads(json.dumps(job))
+
+    _notify_subscribers(job_id, snapshot)
+    return snapshot
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str) -> dict:
+    """Remove a finished or cancelled job from history."""
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        if job["status"] == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="Cancel the running job before deleting it.",
+            )
+        if job["status"] == "queued":
+            cancel_event = _cancel_events.setdefault(job_id, threading.Event())
+            cancel_event.set()
+        _jobs.pop(job_id, None)
+        _cancel_events.pop(job_id, None)
+        _save_jobs_history()
+    return {"deleted": job_id}
 
 
 @app.get("/api/jobs")
@@ -403,14 +507,14 @@ async def stream_job_events(job_id: str) -> StreamingResponse:
     async def event_generator():
         try:
             yield f"data: {json.dumps(initial)}\n\n"
-            if initial["status"] in {"done", "error"}:
+            if initial["status"] in TERMINAL_STATUSES:
                 return
             while True:
                 try:
                     data = await asyncio.wait_for(async_q.get(), timeout=15.0)
                     yield f"data: {data}\n\n"
                     parsed = json.loads(data)
-                    if parsed.get("status") in {"done", "error"}:
+                    if parsed.get("status") in TERMINAL_STATUSES:
                         break
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"

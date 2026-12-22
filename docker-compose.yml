@@ -39,8 +39,12 @@ services:
       WHISPER_MODEL: ${WHISPER_MODEL:-small}
       WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
       WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+      WHISPER_BEAM_SIZE: ${WHISPER_BEAM_SIZE:-1}
+      WHISPER_CPU_THREADS: ${WHISPER_CPU_THREADS:-}
+      WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
       OLLAMA_HOST: ${OLLAMA_HOST:-http://ollama:11434}
+      OLLAMA_BATCH_SIZE: ${OLLAMA_BATCH_SIZE:-40}
       EXTRA_FILLERS: ${EXTRA_FILLERS:-}
     volumes:
       - ./inputs:/app/inputs
@@ -51,7 +55,7 @@ services:
     expose:
       - "8000"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health', timeout=4)"]
       interval: 15s
       timeout: 5s
       retries: 5

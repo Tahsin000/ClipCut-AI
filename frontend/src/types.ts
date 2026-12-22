@@ -18,7 +18,7 @@ export interface InputFileInfo {
 
 export interface ClipProgress {
   name: string;
-  status: "queued" | "running" | "done" | "error";
+  status: "queued" | "running" | "done" | "error" | "cancelled";
   stage: string;
   progress: number;
   message: string;
@@ -36,7 +36,7 @@ export interface EdlRow {
 
 export interface JobRecord {
   job_id: string;
-  status: "queued" | "running" | "done" | "error";
+  status: "queued" | "running" | "done" | "error" | "cancelled";
   stage: string;
   overall_progress: number;
   message: string;

@@ -7,8 +7,10 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  cancelJob,
   createJob,
   deleteInput,
+  deleteJob,
   fetchHealth,
   fetchInputs,
   fetchJobs,
@@ -22,6 +24,7 @@ export function App() {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
 
   const loadWorkspace = useCallback(async () => {
@@ -55,6 +58,9 @@ export function App() {
   const selectedJob =
     jobs.find((job) => job.job_id === selectedJobId) ?? null;
   const activeJobStatus = selectedJob?.status;
+  const hasActiveJobs = jobs.some(
+    (job) => job.status === "queued" || job.status === "running"
+  );
 
   useEffect(() => {
     if (!selectedJobId) return;
@@ -77,20 +83,39 @@ export function App() {
     return unsubscribe;
   }, [selectedJobId, activeJobStatus, loadWorkspace]);
 
+  useEffect(() => {
+    if (!hasActiveJobs) return;
+    const timer = setInterval(() => {
+      void fetchJobs()
+        .then((jobsRes) => {
+          setJobs(jobsRes);
+        })
+        .catch(() => {
+          // Ignore transient poll errors; SSE or next tick will recover.
+        });
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [hasActiveJobs]);
+
   const handleCreateJob = async (params: {
     files: File[];
     existingFiles: string[];
     outputName: string;
   }) => {
     setIsSubmitting(true);
+    setUploadProgress(params.files.length > 0 ? 0 : null);
     try {
-      const created = await createJob(params);
+      const created = await createJob({
+        ...params,
+        onUploadProgress: (pct) => setUploadProgress(pct),
+      });
       setJobs((prev) => [created, ...prev]);
       setSelectedJobId(created.job_id);
       const refreshedInputs = await fetchInputs();
       setInputs(refreshedInputs);
     } finally {
       setIsSubmitting(false);
+      setUploadProgress(null);
     }
   };
 
@@ -98,6 +123,24 @@ export function App() {
     await deleteInput(filename);
     const refreshedInputs = await fetchInputs();
     setInputs(refreshedInputs);
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    const updated = await cancelJob(jobId);
+    setJobs((prev) =>
+      prev.map((item) => (item.job_id === updated.job_id ? updated : item))
+    );
+  };
+
+  const handleDeleteJob = async (jobId: string) => {
+    await deleteJob(jobId);
+    setJobs((prev) => {
+      const remaining = prev.filter((item) => item.job_id !== jobId);
+      setSelectedJobId((cur) =>
+        cur === jobId ? (remaining[0]?.job_id ?? null) : cur
+      );
+      return remaining;
+    });
   };
 
   return (
@@ -160,6 +203,7 @@ export function App() {
             <ClipUploader
               existingInputs={inputs}
               isSubmitting={isSubmitting}
+              uploadProgress={uploadProgress}
               onDeleteInput={handleDeleteInput}
               onSubmitJob={handleCreateJob}
             />
@@ -171,7 +215,11 @@ export function App() {
           </div>
 
           <div className="lg:col-span-7">
-            <JobMonitor job={selectedJob} />
+            <JobMonitor
+              job={selectedJob}
+              onCancelJob={handleCancelJob}
+              onDeleteJob={handleDeleteJob}
+            />
           </div>
         </div>
       </main>

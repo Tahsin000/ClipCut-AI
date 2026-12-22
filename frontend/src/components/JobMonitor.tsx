@@ -1,11 +1,13 @@
 import { useState } from "react";
 import {
   AlertCircle,
+  Ban,
   CheckCircle2,
   Download,
   FileSpreadsheet,
   Film,
   Scissors,
+  Trash2,
 } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -32,6 +34,8 @@ import type { JobRecord } from "@/types";
 
 interface JobMonitorProps {
   job: JobRecord | null;
+  onCancelJob: (jobId: string) => Promise<void>;
+  onDeleteJob: (jobId: string) => Promise<void>;
 }
 
 const STAGE_LABELS: Record<string, string> = {
@@ -42,6 +46,7 @@ const STAGE_LABELS: Record<string, string> = {
   joining: "Joining",
   done: "Completed",
   error: "Failed",
+  cancelled: "Cancelled",
 };
 
 function formatStage(stage: string): string {
@@ -53,13 +58,19 @@ function getBadgeVariant(
 ): "default" | "secondary" | "destructive" | "outline" {
   if (status === "done") return "default";
   if (status === "error") return "destructive";
-  if (status === "running" || status === "transcribing" || status === "filtering" || status === "cutting" || status === "joining") {
+  if (
+    status === "running" ||
+    status === "transcribing" ||
+    status === "filtering" ||
+    status === "cutting" ||
+    status === "joining"
+  ) {
     return "secondary";
   }
   return "outline";
 }
 
-export function JobMonitor({ job }: JobMonitorProps) {
+export function JobMonitor({ job, onCancelJob, onDeleteJob }: JobMonitorProps) {
   const [edlFilter, setEdlFilter] = useState<"ALL" | "KEEP" | "DROP">("ALL");
 
   if (!job) {
@@ -94,9 +105,36 @@ export function JobMonitor({ job }: JobMonitorProps) {
                 Job ID: <span className="font-mono">{job.job_id}</span>
               </CardDescription>
             </div>
-            <Badge variant={getBadgeVariant(job.status)}>
-              {formatStage(job.stage)}
-            </Badge>
+            <div className="flex items-center gap-2">
+              <Badge variant={getBadgeVariant(job.status)}>
+                {formatStage(job.stage)}
+              </Badge>
+              {(job.status === "queued" || job.status === "running") && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void onCancelJob(job.job_id)}
+                >
+                  <Ban className="size-3.5" />
+                  Cancel
+                </Button>
+              )}
+              {(job.status === "done" ||
+                job.status === "error" ||
+                job.status === "cancelled") && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground hover:text-destructive"
+                  onClick={() => void onDeleteJob(job.job_id)}
+                >
+                  <Trash2 className="size-3.5" />
+                  Remove
+                </Button>
+              )}
+            </div>
           </div>
         </CardHeader>
         <CardContent className="space-y-4">

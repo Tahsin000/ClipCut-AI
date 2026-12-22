@@ -45,10 +45,25 @@ export async function fetchJob(jobId: string): Promise<JobRecord> {
   return handleResponse<JobRecord>(res);
 }
 
-export async function createJob(params: {
+export async function cancelJob(jobId: string): Promise<JobRecord> {
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+  });
+  return handleResponse<JobRecord>(res);
+}
+
+export async function deleteJob(jobId: string): Promise<void> {
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+  await handleResponse<{ deleted: string }>(res);
+}
+
+export function createJob(params: {
   files: File[];
   existingFiles: string[];
   outputName?: string;
+  onUploadProgress?: (percent: number) => void;
 }): Promise<JobRecord> {
   const form = new FormData();
   for (const file of params.files) {
@@ -61,11 +76,44 @@ export async function createJob(params: {
     form.append("output_name", params.outputName.trim());
   }
 
-  const res = await fetch("/api/jobs", {
-    method: "POST",
-    body: form,
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/jobs");
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && params.onUploadProgress) {
+        const pct = Math.min(100, Math.round((event.loaded / event.total) * 100));
+        params.onUploadProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as JobRecord);
+        } catch {
+          reject(new Error("Invalid response from server."));
+        }
+        return;
+      }
+      let detail = `Request failed (${xhr.status})`;
+      try {
+        const data = JSON.parse(xhr.responseText);
+        if (data && typeof data.detail === "string") {
+          detail = data.detail;
+        }
+      } catch {
+        // Ignore parse failures on non-JSON error bodies.
+      }
+      reject(new Error(detail));
+    };
+
+    xhr.onerror = () => {
+      reject(new Error("Network error while uploading job."));
+    };
+
+    xhr.send(form);
   });
-  return handleResponse<JobRecord>(res);
 }
 
 export function subscribeJobEvents(
@@ -73,29 +121,50 @@ export function subscribeJobEvents(
   onUpdate: (job: JobRecord) => void,
   onError?: () => void
 ): () => void {
-  const source = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events`);
+  let closed = false;
+  let source: EventSource | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-  source.onmessage = (event) => {
-    try {
-      const parsed = JSON.parse(event.data) as JobRecord;
-      onUpdate(parsed);
-      if (parsed.status === "done" || parsed.status === "error") {
-        source.close();
+  const connect = () => {
+    if (closed) return;
+    source = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events`);
+
+    source.onmessage = (event) => {
+      try {
+        const parsed = JSON.parse(event.data) as JobRecord;
+        onUpdate(parsed);
+        if (
+          parsed.status === "done" ||
+          parsed.status === "error" ||
+          parsed.status === "cancelled"
+        ) {
+          closed = true;
+          source?.close();
+        }
+      } catch {
+        // Ignore malformed SSE keep-alive or partial chunks.
       }
-    } catch {
-      // Ignore malformed SSE keep-alive or partial chunks.
-    }
+    };
+
+    source.onerror = () => {
+      source?.close();
+      if (onError) {
+        onError();
+      }
+      if (!closed) {
+        reconnectTimer = setTimeout(connect, 2000);
+      }
+    };
   };
 
-  source.onerror = () => {
-    if (onError) {
-      onError();
-    }
-    source.close();
-  };
+  connect();
 
   return () => {
-    source.close();
+    closed = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+    }
+    source?.close();
   };
 }
 

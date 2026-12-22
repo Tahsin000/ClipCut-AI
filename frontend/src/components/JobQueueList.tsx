@@ -1,4 +1,4 @@
-import { CheckCircle2, Clock, Loader2, XCircle } from "lucide-react";
+import { Ban, CheckCircle2, Clock, Loader2, XCircle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import {
   Card,
@@ -22,6 +22,9 @@ function StatusIcon({ status }: { status: JobRecord["status"] }) {
   }
   if (status === "error") {
     return <XCircle className="size-4 text-destructive" />;
+  }
+  if (status === "cancelled") {
+    return <Ban className="size-4 text-muted-foreground" />;
   }
   if (status === "running") {
     return <Loader2 className="size-4 animate-spin text-primary" />;
@@ -87,7 +90,9 @@ export function JobQueueList({
                             ? "destructive"
                             : job.status === "done"
                               ? "default"
-                              : "secondary"
+                              : job.status === "cancelled"
+                                ? "outline"
+                                : "secondary"
                         }
                         className="capitalize"
                       >
